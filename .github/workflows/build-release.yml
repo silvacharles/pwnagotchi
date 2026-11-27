@@ -1,0 +1,92 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version tag (e.g., v1.5.6)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build pwnagotchi image
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set version
+        id: version
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "version=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
+          else
+            echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get -y update || true
+          sudo apt-get -y install qemu-system-arm qemu-user-static binfmt-support bmap-tools kpartx
+          sudo update-binfmts --display
+
+      - name: Install Packer
+        run: |
+          PACKER_VERSION=1.7.2
+          curl -fsSL https://releases.hashicorp.com/packer/${PACKER_VERSION}/packer_${PACKER_VERSION}_linux_amd64.zip -o /tmp/packer.zip
+          unzip /tmp/packer.zip -d /tmp
+          sudo mv /tmp/packer /usr/bin/packer
+
+      - name: Install Packer ARM plugin
+        run: |
+          git clone https://github.com/solo-io/packer-plugin-arm-image /tmp/packer-plugin-arm-image
+          cd /tmp/packer-plugin-arm-image && go get -d ./... && go build
+          sudo cp /tmp/packer-plugin-arm-image/packer-plugin-arm-image /usr/bin
+
+      - name: Build image
+        run: |
+          cd builder && sudo /usr/bin/packer build -var "pwn_hostname=pwnagotchi" -var "pwn_version=${{ steps.version.outputs.version }}" pwnagotchi.json
+          sudo mv builder/output-pwnagotchi/image pwnagotchi-raspian-os-lite-${{ steps.version.outputs.version }}.img
+          sudo sha256sum pwnagotchi-raspian-os-lite-${{ steps.version.outputs.version }}.img > pwnagotchi-raspian-os-lite-${{ steps.version.outputs.version }}.sha256
+          sudo zip pwnagotchi-raspian-os-lite-${{ steps.version.outputs.version }}.zip pwnagotchi-raspian-os-lite-${{ steps.version.outputs.version }}.sha256 pwnagotchi-raspian-os-lite-${{ steps.version.outputs.version }}.img
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pwnagotchi-image
+          path: |
+            pwnagotchi-raspian-os-lite-${{ steps.version.outputs.version }}.zip
+            pwnagotchi-raspian-os-lite-${{ steps.version.outputs.version }}.sha256
+            pwnagotchi-raspian-os-lite-${{ steps.version.outputs.version }}.img
+          retention-days: 30
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        if: github.event_name == 'push'
+        with:
+          tag_name: ${{ steps.version.outputs.version }}
+          name: pwnagotchi ${{ steps.version.outputs.version }}
+          draft: false
+          prerelease: false
+          files: |
+            pwnagotchi-raspian-os-lite-${{ steps.version.outputs.version }}.zip
+            pwnagotchi-raspian-os-lite-${{ steps.version.outputs.version }}.sha256
+            pwnagotchi-raspian-os-lite-${{ steps.version.outputs.version }}.img
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -rf /tmp/packer-plugin-arm-image
+          rm -f pwnagotchi-raspbian-os-lite-*.zip pwnagotchi-raspbian-os-lite-*.img pwnagotchi-raspbian-os-lite-*.sha256
+          rm -rf builder/output-pwnagotchi builder/packer_cache
